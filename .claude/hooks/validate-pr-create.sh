@@ -26,7 +26,16 @@ fi
 
 ERRORS=""
 
-# Extract --title value (macOS-compatible, no grep -P)
+# Extract --title value (macOS-compatible, no grep -P).
+#
+# Kept as the original non-greedy `[^"']*` form: PR titles are short,
+# single-line, and conventionally do NOT contain embedded `"` or `'`
+# (they're command-line arguments and gh would have shell-escape
+# friction). The greedy + flag-boundary fix used in the body extractors
+# (me2resh/apexyard#227) is NOT applied here on purpose — when the
+# command has a multi-line `--body "$(cat <<'EOF' ... EOF)"` after the
+# title, greedy match over-consumes the body content as part of the
+# title value. Non-greedy is correct for this position.
 TITLE=$(echo "$COMMAND" | sed -n 's/.*--title[[:space:]]*["'"'"']\([^"'"'"']*\)["'"'"'].*/\1/p' | head -1)
 if [ -z "$TITLE" ]; then
   TITLE=$(echo "$COMMAND" | sed -n 's/.*--title[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -1)
@@ -39,11 +48,31 @@ fi
 # The accepted type list is project-configurable via .claude/project-config.json
 # (.pr.title_type_whitelist). Defaults ship at .claude/project-config.defaults.json.
 # See apexyard#109.
+#
+# Resolve the directory holding the config:
+#   - HOOK_DIR points at the lib files (always next to this script).
+#   - CONFIG_ROOT is the ops fork (where .claude/project-config.json lives).
+#     When the operator runs inside workspace/<project>/, `git rev-parse
+#     --show-toplevel` resolves to the project clone, NOT the ops fork —
+#     resulting in tracker.kind defaulting to "gh" even when the operator
+#     configured Linear / Jira / Asana / custom (me2resh/apexyard#310).
+#     `_lib-ops-root.sh` walks up to the ops-fork anchor (v2 marker or v1
+#     pair) and is the right primitive.
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-PR_TYPES=""
-if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/.claude/hooks/_lib-read-config.sh" ]; then
+CONFIG_ROOT=""
+if [ -f "$HOOK_DIR/_lib-ops-root.sh" ]; then
   # shellcheck disable=SC1090,SC1091
-  . "$REPO_ROOT/.claude/hooks/_lib-read-config.sh"
+  . "$HOOK_DIR/_lib-ops-root.sh"
+  CONFIG_ROOT=$(resolve_ops_root "$PWD")
+fi
+if [ -z "$CONFIG_ROOT" ]; then
+  CONFIG_ROOT="$REPO_ROOT"
+fi
+PR_TYPES=""
+if [ -f "$HOOK_DIR/_lib-read-config.sh" ]; then
+  # shellcheck disable=SC1090,SC1091
+  . "$HOOK_DIR/_lib-read-config.sh"
   PR_TYPES=$(config_get '.pr.title_type_whitelist[]' 2>/dev/null | paste -sd'|' -)
 fi
 if [ -z "$PR_TYPES" ]; then
@@ -61,19 +90,50 @@ if [ -n "$TITLE" ]; then
   fi
 fi
 
-# Verify the ticket in the title actually exists in the tracker repo
-# (backstop for ticket-vocabulary.md — catches fabricated #N in PR titles)
+# Verify the ticket in the title actually exists in the tracker
+# (backstop for ticket-vocabulary.md — catches fabricated #N in PR titles).
+#
+# Tracker-aware: uses `_lib-tracker.sh` for the existence check. Default
+# config (tracker.kind = gh) preserves today's behaviour exactly: dispatches
+# to `gh issue view --repo <owner/repo>`, with the upstream-fallback step
+# for fork → upstream PRs (#207). When the adopter has configured Linear /
+# Jira / Asana / custom, the tracker lib calls THAT CLI instead; for those
+# kinds the `--repo` and upstream concepts may not apply, so the upstream
+# fallback is skipped. `tracker.kind = none` short-circuits the existence
+# check (caller falls back to shape-only via `tracker_id_pattern`).
 if [ -n "$TICKET_REF" ]; then
   # Extract digits from the ref (works for both #N and PREFIX-N)
   TICKET_NUM=$(echo "$TICKET_REF" | grep -oE '[0-9]+$')
 
-  # Resolve tracker repo: prefer --repo flag, then project-config.json, then origin
-  REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+  # Load the tracker library (kind / view command / id pattern).
+  # Source from HOOK_DIR so we don't depend on cwd-relative resolution
+  # (inside workspace/<project>/ the lib still lives at the ops fork). The
+  # lib itself reads config via _lib-read-config.sh which now resolves
+  # from the ops fork too (me2resh/apexyard#310).
+  TRACKER_KIND="gh"
+  if [ -f "$HOOK_DIR/_lib-tracker.sh" ]; then
+    # shellcheck disable=SC1090,SC1091
+    . "$HOOK_DIR/_lib-tracker.sh"
+    TRACKER_KIND=$(tracker_kind)
+  fi
+
+  # Short-circuit: existence verification disabled.
+  if [ "$TRACKER_KIND" = "none" ]; then
+    # Shape-only validation already happened above (PR title regex). Nothing
+    # more to do for this branch.
+    TICKET_NUM=""
+  fi
+
+  # Resolve tracker repo: prefer --repo flag, then ops-fork-rooted
+  # project-config.json (.tracker_repo), then origin remote of the
+  # current cwd's git checkout. The ops-fork-rooted read matters when the
+  # operator is inside workspace/<project>/ — the project clone's git root
+  # is NOT where the framework config lives.
   TRACKER_REPO=""
   if [ -n "$CMD_REPO" ]; then
     TRACKER_REPO="$CMD_REPO"
-  elif [ -f "${REPO_ROOT}/.claude/project-config.json" ]; then
-    TRACKER_REPO=$(jq -r '.tracker_repo // empty' "${REPO_ROOT}/.claude/project-config.json" 2>/dev/null)
+  elif [ -n "$CONFIG_ROOT" ] && [ -f "${CONFIG_ROOT}/.claude/project-config.json" ]; then
+    TRACKER_REPO=$(jq -r '.tracker_repo // empty' "${CONFIG_ROOT}/.claude/project-config.json" 2>/dev/null)
   fi
   if [ -z "$TRACKER_REPO" ]; then
     # Parse owner/repo from origin remote
@@ -81,14 +141,52 @@ if [ -n "$TICKET_REF" ]; then
     TRACKER_REPO=$(echo "$ORIGIN_URL" | sed -nE 's|.*[:/]([^/:]+/[^/]+)\.git$|\1|p; s|.*[:/]([^/:]+/[^/]+)$|\1|p' | head -1)
   fi
 
-  if [ -n "$TICKET_NUM" ] && [ -n "$TRACKER_REPO" ]; then
-    # Fetch both number and state in one call so we can distinguish
-    # "does not exist" from "exists but CLOSED". Both are blocking.
-    ISSUE_JSON=$(gh issue view "$TICKET_NUM" --repo "$TRACKER_REPO" --json number,state 2>/dev/null)
+  # Optional upstream fallback (me2resh/apexyard#207). When the primary
+  # tracker resolution returns nothing for #N, recheck against the `upstream`
+  # remote if one is configured. Lets a fork's `fix(#N)` validate when the
+  # ticket lives on upstream and the PR targets upstream — and avoids the
+  # cross-repo workaround (`fix(owner/repo#N)`) that passes the hook but
+  # breaks GitHub's bare-#N auto-close on merge.
+  #
+  # The upstream fallback only makes sense for the gh kind — Linear / Jira /
+  # Asana don't have a fork-of-a-tracker concept.
+  UPSTREAM_REPO=""
+  if [ "$TRACKER_KIND" = "gh" ] && git remote get-url upstream >/dev/null 2>&1; then
+    UPSTREAM_URL=$(git remote get-url upstream 2>/dev/null)
+    UPSTREAM_REPO=$(echo "$UPSTREAM_URL" | sed -nE 's|.*[:/]([^/:]+/[^/]+)\.git$|\1|p; s|.*[:/]([^/:]+/[^/]+)$|\1|p' | head -1)
+    # Skip the redundant check when upstream resolves to the same repo as
+    # the primary tracker (running inside the framework itself, or when
+    # --repo on the gh command points at upstream directly).
+    if [ "$UPSTREAM_REPO" = "$TRACKER_REPO" ]; then
+      UPSTREAM_REPO=""
+    fi
+  fi
+
+  if [ -n "$TICKET_NUM" ] && { [ "$TRACKER_KIND" != "gh" ] || [ -n "$TRACKER_REPO" ]; }; then
+    # Dispatch via the tracker lib. For non-gh kinds the {owner_repo}
+    # placeholder is supplied but the template may not reference it.
+    ISSUE_JSON=$(tracker_view "$TICKET_NUM" "$TRACKER_REPO" 2>/dev/null)
+    # Short-circuit: only consult upstream (gh only) when primary missed.
+    # Records which tracker actually matched so the CLOSED-state error names
+    # the right repo.
+    MATCHED_REPO="$TRACKER_REPO"
+    if [ -z "$ISSUE_JSON" ] && [ -n "$UPSTREAM_REPO" ]; then
+      ISSUE_JSON=$(tracker_view "$TICKET_NUM" "$UPSTREAM_REPO" 2>/dev/null)
+      if [ -n "$ISSUE_JSON" ]; then
+        MATCHED_REPO="$UPSTREAM_REPO"
+      fi
+    fi
     if [ -z "$ISSUE_JSON" ]; then
+      # Name both trackers in the error when an upstream fallback was tried,
+      # so the operator sees exactly where the lookup was attempted.
+      if [ -n "$UPSTREAM_REPO" ]; then
+        NOT_FOUND_LOC="${TRACKER_REPO} or upstream ${UPSTREAM_REPO}"
+      else
+        NOT_FOUND_LOC="${TRACKER_REPO}"
+      fi
       cat >&2 <<MSG
 BLOCKED: PR title references ${TICKET_REF} but issue #${TICKET_NUM} does not
-exist in ${TRACKER_REPO}.
+exist in ${NOT_FOUND_LOC}.
 
 This is the failure mode the ticket-vocabulary rule exists to prevent — do NOT
 use tracker notation (#N) for plan items that have no real issue behind them.
@@ -103,10 +201,20 @@ MSG
     fi
 
     ISSUE_STATE=$(echo "$ISSUE_JSON" | jq -r '.state // empty' 2>/dev/null)
-    if [ "$ISSUE_STATE" = "CLOSED" ]; then
+    # Closed-state recognition is tracker-specific. gh: "CLOSED". Asana: "Closed".
+    # Linear / Jira: "Done", "Closed", "Cancelled", "Resolved" etc. — list the
+    # common closed states so non-gh adopters get the same gate as gh adopters.
+    ISSUE_STATE_LC=$(echo "$ISSUE_STATE" | tr '[:upper:]' '[:lower:]')
+    case "$ISSUE_STATE_LC" in
+      closed|done|cancelled|canceled|resolved|completed)
+        IS_CLOSED=1 ;;
+      *)
+        IS_CLOSED=0 ;;
+    esac
+    if [ "$IS_CLOSED" = "1" ]; then
       cat >&2 <<MSG
 BLOCKED: PR title references ${TICKET_REF} but issue #${TICKET_NUM} in
-${TRACKER_REPO} is CLOSED.
+${MATCHED_REPO} is CLOSED.
 
 Every PR needs its own OPEN ticket. Referencing a closed issue means the PR
 has no live acceptance criteria, no QA handoff, and no tracker row to move
@@ -117,7 +225,7 @@ Common causes:
     describes the follow-up, link back to the closed one in the body, and
     use the new number in the PR title.
   - The closed issue was auto-closed by a prior PR that didn't fully finish
-    the work → re-open it (gh issue reopen ${TICKET_NUM} --repo ${TRACKER_REPO})
+    the work → re-open it (gh issue reopen ${TICKET_NUM} --repo ${MATCHED_REPO})
     or create a new ticket for the remaining work.
   - The number is a typo → fix the PR title.
 
@@ -153,11 +261,14 @@ if echo "$COMMAND" | grep -qE '\-\-body(-file)?\b'; then
   HAYSTACK=$(printf '%s\n%s\n' "$BODY_CONTENT" "$COMMAND")
 
   # Load required sections + skip marker from project config (shared reader).
+  # Source via HOOK_DIR so this works regardless of cwd (inside a workspace
+  # clone, REPO_ROOT would point at the project — _lib-read-config.sh itself
+  # resolves the config files relative to the ops fork).
   # shellcheck disable=SC1090,SC1091
   REQUIRED_SECTIONS=""
   PR_SKIP_MARKER=""
-  if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/.claude/hooks/_lib-read-config.sh" ]; then
-    . "$REPO_ROOT/.claude/hooks/_lib-read-config.sh"
+  if [ -f "$HOOK_DIR/_lib-read-config.sh" ]; then
+    . "$HOOK_DIR/_lib-read-config.sh"
     REQUIRED_SECTIONS=$(config_get '.pr.required_sections[]' 2>/dev/null)
     PR_SKIP_MARKER=$(config_get_or '.pr.skip_marker' '<!-- pr-sections: skip -->' 2>/dev/null)
   fi
@@ -206,9 +317,10 @@ EOF
   # reference doesn't accidentally count.
   ALLOW_MULTI_CLOSES="false"
   MULTI_CLOSE_SKIP="<!-- multi-close: approved -->"
+  # Source via HOOK_DIR — see note above on cwd-relative resolution.
   # shellcheck disable=SC1090,SC1091
-  if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/.claude/hooks/_lib-read-config.sh" ]; then
-    . "$REPO_ROOT/.claude/hooks/_lib-read-config.sh"
+  if [ -f "$HOOK_DIR/_lib-read-config.sh" ]; then
+    . "$HOOK_DIR/_lib-read-config.sh"
     CFG_ALLOW=$(config_get_or '.pr.allow_multiple_closes' 'false' 2>/dev/null)
     if [ "$CFG_ALLOW" = "true" ]; then ALLOW_MULTI_CLOSES="true"; fi
     CFG_MARKER=$(config_get_or '.pr.multi_close_skip_marker' "$MULTI_CLOSE_SKIP" 2>/dev/null)
@@ -267,8 +379,16 @@ EOF
   fi
 fi
 
-# Validate branch name has ticket ID
-CURRENT_BRANCH=$(git branch --show-current 2>/dev/null)
+# Validate branch name has ticket ID.
+#
+# Read the branch from the `--head` flag when present, so this hook is
+# safe to run from a different worktree's $PWD (Agent fan-out workers
+# `cd` into their own worktree before running `gh pr create`, but the
+# harness $PWD may still be a sibling worktree's directory). Falls back
+# to local HEAD when `--head` isn't passed — preserves today's behaviour
+# for anyone using the implicit-branch shape. See me2resh/apexyard#194.
+HEAD_FLAG=$(echo "$COMMAND" | sed -nE 's/.*--head[[:space:]]+([^[:space:]]+).*/\1/p' | head -1)
+CURRENT_BRANCH="${HEAD_FLAG:-$(git branch --show-current 2>/dev/null)}"
 if [ -n "$CURRENT_BRANCH" ] && [ "$CURRENT_BRANCH" != "main" ] && [ "$CURRENT_BRANCH" != "master" ]; then
   # Release-cut branches are exempt — same recognition `validate-branch-name.sh`
   # added in me2resh/apexyard#168 / #169. Release branches don't carry a
