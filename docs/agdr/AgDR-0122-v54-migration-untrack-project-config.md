@@ -12,29 +12,38 @@ In #1065 the **framework** repo was fixed (untracked the file, shipped a tracked
 
 ## Options Considered
 
-| Option | Pros | Cons |
-|--------|------|------|
-| A — No-op placeholder (like the last 4 hops) | Simplest; zero risk of touching adopter state | Leaves the #1065 data-loss window open on every adopter fork; the release-time migration check would pass on an empty promise |
+| Option                                                                                          | Pros                                                                                                             | Cons                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| A — No-op placeholder (like the last 4 hops)                                                    | Simplest; zero risk of touching adopter state                                                                    | Leaves the #1065 data-loss window open on every adopter fork; the release-time migration check would pass on an empty promise             |
 | B — Real migration: `git rm --cached` the file on the adopter fork, idempotent, defer-not-force | Closes the window during the `/update` flow the adopter already runs; preserves working-tree content; safe guard | Mutates adopter git state — needs a correct guard so it never touches an already-untracked file or forces past an unexpected staged state |
-| C — Rely on merge semantics + the SessionStart `check-git-hooks-installed`-style advisory only | No migration script to write | Merge semantics for modify/delete are unreliable; no advisory exists for this file; leaves the fix to chance |
+| C — Rely on merge semantics + the SessionStart `check-git-hooks-installed`-style advisory only  | No migration script to write                                                                                     | Merge semantics for modify/delete are unreliable; no advisory exists for this file; leaves the fix to chance                              |
 
 ## Decision
 
 Chosen: **Option B**, because the data-loss window is real and only the adopter's own fork can close it, and `/update`'s migration chain is exactly the mechanism designed to apply a per-release adopter-side change. The script:
 
-- Guards on "currently tracked" (`git ls-files --error-unmatch`) — a no-op if already untracked.
-- Runs `git rm --cached`, leaving the working-tree file and the adopter's customisations in place.
-- Stages the untrack rather than committing it (operator owns the commit, matching the rest of `/update`).
-- Defers to the operator (exit 1) rather than `-f`-forcing past an unexpected staged state, so it can never discard a staged change.
+* Guards on "currently tracked" (`git ls-files --error-unmatch`) — a no-op if already untracked.
+
+* Runs `git rm --cached`, leaving the working-tree file and the adopter's customisations in place.
+
+* Stages the untrack rather than committing it (operator owns the commit, matching the rest of `/update`).
+
+* Defers to the operator (exit 1) rather than `-f`-forcing past an unexpected staged state, so it can never discard a staged change.
 
 ## Consequences
 
-- Adopters upgrading past v5.4.0 get the untrack automatically via `/update`; the inert `.gitignore` entry finally applies and a `git checkout` can no longer overwrite their private config.
-- Sets the precedent that a release which changes a config-tracking invariant ships a **real** migration, not a placeholder — the judgement `/release` step 3's soft check exists to prompt.
-- `.claude/migrations/` remains framework release tooling, distinct from the DB-migration gate (`require-migration-ticket.sh`), whose paths deliberately do not match this directory.
+* Adopters upgrading past v5.4.0 get the untrack automatically via `/update`; the inert `.gitignore` entry finally applies and a `git checkout` can no longer overwrite their private config.
+
+* Sets the precedent that a release which changes a config-tracking invariant ships a **real** migration, not a placeholder — the judgement `/release` step 3's soft check exists to prompt.
+
+* `.claude/migrations/` remains framework release tooling, distinct from the DB-migration gate (`require-migration-ticket.sh`), whose paths deliberately do not match this directory.
 
 ## Artifacts
 
-- `.claude/migrations/v5.3.0-to-v5.4.0.sh`, `.claude/hooks/tests/test_v54_migration.sh`, `docs/upgrading.md` (this PR, #1131)
-- Root cause + framework-side fix: #1065 (`fix(#1031)`)
-- Migration-chain design: AgDR-0032; release-time migration check: #1105
+* `.claude/migrations/v5.3.0-to-v5.4.0.sh`, `.claude/hooks/tests/test_v54_migration.sh`, `docs/upgrading.md` (this PR, #1131)
+
+* Root cause + framework-side fix: #1065 (`fix(#1031)`)
+
+* Migration-chain design: AgDR-0032; release-time migration check: #1105
+
+<!-- mdnest:fa338b81-6999-4d0c-9c40-66329f3884fa -->
